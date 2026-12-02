@@ -200,7 +200,11 @@ class BeetsRunner:
                 if not fields:
                     continue
                 for name, value in fields.items():
-                    item[name] = list(value)
+                    if name == "artist":       # single-valued in beets
+                        if len(value) == 1:
+                            item[name] = value[0]
+                    else:
+                        item[name] = list(value)
                 item.store()
                 updated += 1
                 if item.album_id is not None:

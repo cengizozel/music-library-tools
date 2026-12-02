@@ -14,6 +14,10 @@ Sections:
                             "release_type": str, "track_keys": [...], "decided_at": iso}
   artist_map  lowercased raw albumartist -> canonical primary artist
               (identity mapping means "user said keep as-is")
+  artist_alias  folded artist name -> the one name to credit on tracks, for an
+              artist known under several names ("Ye" -> "Kanye West"). Unlike
+              artist_map, which only decides where an album is filed, this
+              rewrites the ARTIST / ARTISTS tags.
   genre_map   folded raw genre value -> list of genres to write instead
               (one-item list = respell or keep, several = split, empty = drop;
               see genre_normalizer)
@@ -41,6 +45,7 @@ class DecisionStore:
             "tracks": {},
             "albums": {},
             "artist_map": {},
+            "artist_alias": {},
             "genre_map": {},
             "attempts": {},   # album_key -> iso time of last failed quiet match
         }
@@ -51,7 +56,7 @@ class DecisionStore:
                     f"{self.path} was written by a newer tool "
                     f"(schema {loaded.get('schema_version')} > {SCHEMA_VERSION})"
                 )
-            for section in ("tracks", "albums", "artist_map", "genre_map", "attempts"):
+            for section in ("tracks", "albums", "artist_map", "artist_alias", "genre_map", "attempts"):
                 self.data[section].update(loaded.get(section, {}))
 
     def save(self):
@@ -144,6 +149,17 @@ class DecisionStore:
 
     def set_canonical_artist(self, raw: str, canonical: str):
         self.data["artist_map"][fold(raw)] = canonical.strip()
+        self.mutations += 1
+        self.save()
+
+    # --- artist aliases ---
+
+    def artist_alias(self, raw: str) -> str | None:
+        """The one name to credit for an artist known under several names."""
+        return self.data["artist_alias"].get(fold(raw))
+
+    def set_artist_alias(self, raw: str, canonical: str):
+        self.data["artist_alias"][fold(raw)] = canonical.strip()
         self.mutations += 1
         self.save()
 

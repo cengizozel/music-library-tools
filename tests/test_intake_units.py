@@ -805,3 +805,35 @@ def test_retag_mp3_joined_genre(tmp_path):
     assert "albumartists" not in plan          # no ALBUMARTISTS tag, nothing to reduce
     assert apply_retag(f, plan)
     assert list(ID3(f)["TCON"].text) == ["Gothic", "Hip Hop", "Lo-Fi"]
+
+
+def test_artist_alias_renames_track_credits(tmp_path):
+    from intake import rename_credits
+    alias = {"ye": "Kanye West"}.get
+    look = lambda v: alias(v.casefold())
+    assert rename_credits("JAY-Z & Ye", look) == "JAY-Z & Kanye West"
+    assert rename_credits("Ye feat. Frank Ocean", look) == "Kanye West feat. Frank Ocean"
+    assert rename_credits("Yeat", look) == "Yeat"                      # contains, is not, the alias
+    assert rename_credits("Lil Ye Man", look) == "Lil Ye Man"
+
+    f = tmp_path / "t.flac"
+    _silent_flac(f)
+    from mutagen.flac import FLAC
+    t = FLAC(f)
+    t["artist"] = ["JAY-Z & Ye"]; t["artists"] = ["JAY-Z", "Ye", "Kanye West"]
+    t["albumartist"] = ["Kanye West"]; t["genre"] = ["Hip Hop"]
+    t.save()
+    plan = plan_retag(f, _lookup({}), look)
+    assert plan["artists"] == (["JAY-Z", "Ye", "Kanye West"], ["JAY-Z", "Kanye West"])   # no repeat
+    assert apply_retag(f, plan)
+    t = FLAC(f)
+    assert t["artist"] == ["JAY-Z & Kanye West"] and t["artists"] == ["JAY-Z", "Kanye West"]
+    assert plan_retag(f, _lookup({}), look) == {}
+    assert plan_retag(f, _lookup({})) == {}                           # no alias map given
+
+
+def test_artist_alias_store_roundtrip(tmp_path):
+    store = DecisionStore(tmp_path / "d.json")
+    assert store.artist_alias("Ye") is None
+    store.set_artist_alias("Ye", "Kanye West")
+    assert DecisionStore(tmp_path / "d.json").artist_alias("ye") == "Kanye West"

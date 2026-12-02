@@ -175,6 +175,11 @@ just imported:
 - **Album artists**: the multi-value `ALBUMARTISTS` tag is set to the single
   `ALBUMARTIST`, so an album is filed under one artist. Track-level `ARTISTS`
   is left alone, so guests still link to their own artist pages.
+- **Artist aliases**: an artist known under several names is credited under
+  one. The `artist_alias` section of `decisions.json` maps a name to the name
+  to write ("ye" to "Kanye West"), applied to each `ARTISTS` value and to the
+  matching names inside the `ARTIST` string. Add entries by hand; nothing is
+  guessed.
 
 To apply the rules to the whole library, for example after editing `genre_map`:
 

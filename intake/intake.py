@@ -225,29 +225,48 @@ def read_tags(path: Path) -> dict:
 
 
 def _tag_state(path: Path):
-    """(tag object, genres, albumartist, albumartists-or-None) of a FLAC or MP3;
-    None for other formats and unreadable files."""
+    """(tag object, genres, albumartist, albumartists-or-None, artist,
+    artists-or-None) of a FLAC or MP3; None for other formats and unreadable files."""
     ext = path.suffix.lower()
     try:
         if ext == ".flac":
             from mutagen.flac import FLAC
             t = FLAC(path)
             return (t, list(t.get("genre", [])), list(t.get("albumartist", [])),
-                    list(t["albumartists"]) if "albumartists" in t else None)
+                    list(t["albumartists"]) if "albumartists" in t else None,
+                    list(t.get("artist", [])),
+                    list(t["artists"]) if "artists" in t else None)
         if ext == ".mp3":
             from mutagen.id3 import ID3
             t = ID3(path)
             tcon, tpe2 = t.get("TCON"), t.get("TPE2")
             multi = next((f for f in t.getall("TXXX")
                           if f.desc.upper() == "ALBUMARTISTS"), None)
+            tpe1 = t.get("TPE1")
+            credits = next((f for f in t.getall("TXXX")
+                            if f.desc.upper() == "ARTISTS"), None)
             return (t, list(tcon.text) if tcon else [], list(tpe2.text) if tpe2 else [],
-                    list(multi.text) if multi else None)
+                    list(multi.text) if multi else None,
+                    list(tpe1.text) if tpe1 else [],
+                    list(credits.text) if credits else None)
     except Exception:
         return None
     return None
 
 
-def plan_retag(path: Path, lookup) -> dict:
+_CREDIT_SEP = re.compile(r"(\s*[,;&/]\s*|\s+(?:feat\.?|ft\.?|featuring|with|vs\.?|x)\s+)",
+                         re.IGNORECASE)
+
+
+def rename_credits(value: str, alias) -> str:
+    """A track artist string with each credited name run through the alias map.
+    'JAY-Z & Ye' with Ye -> Kanye West gives 'JAY-Z & Kanye West'; a name that
+    only contains an alias ('Yeat') is left alone."""
+    parts = _CREDIT_SEP.split(value)
+    return "".join(alias(p) or p if i % 2 == 0 else p for i, p in enumerate(parts))
+
+
+def plan_retag(path: Path, lookup, alias=None) -> dict:
     """Tag changes the library rules call for on one file, as {field: (old, new)}.
 
     genres        current GENRE values run through the genre map
@@ -255,12 +274,24 @@ def plan_retag(path: Path, lookup) -> dict:
                   ALBUMARTIST. MusicBrainz fills it with every credited performer
                   (composer, orchestra, conductor...), and players that read it
                   list each of them as an album artist.
+    artists       each ARTISTS value run through the artist alias map (an
+                  artist's other names -> the one name to credit), so one
+                  person does not end up with two artist pages
+    artist        the ARTIST display string, same renames
     Empty dict when the file is already right."""
     state = _tag_state(path)
     if state is None:
         return {}
-    _, genres, albumartist, albumartists = state
+    _, genres, albumartist, albumartists, artist, artists = state
     plan = {}
+    if alias is not None:
+        if artists is not None:
+            renamed = list(dict.fromkeys(alias(a) or a for a in artists))
+            if renamed != artists:
+                plan["artists"] = (artists, renamed)
+        renamed = [rename_credits(a, alias) for a in artist]
+        if renamed != artist:
+            plan["artist"] = (artist, renamed)
     wanted = normalize_genres(genres, lookup)
     if wanted != genres:
         plan["genres"] = (genres, wanted)
@@ -283,8 +314,20 @@ def apply_retag(path: Path, plan: dict) -> bool:
                     del t["genre"]
             if "albumartists" in plan:
                 t["albumartists"] = plan["albumartists"][1]
+            if "artists" in plan:
+                t["artists"] = plan["artists"][1]
+            if "artist" in plan:
+                t["artist"] = plan["artist"][1]
         else:
-            from mutagen.id3 import TCON, TXXX
+            from mutagen.id3 import TCON, TPE1, TXXX
+            if "artists" in plan:
+                for frame in t.getall("TXXX"):
+                    if frame.desc.upper() == "ARTISTS":
+                        t.delall(f"TXXX:{frame.desc}")
+                t.add(TXXX(encoding=3, desc="ARTISTS", text=plan["artists"][1]))
+            if "artist" in plan:
+                t.delall("TPE1")
+                t.add(TPE1(encoding=3, text=plan["artist"][1]))
             if "genres" in plan:
                 t.delall("TCON")
                 if plan["genres"][1]:
@@ -1798,7 +1841,7 @@ class Pipeline:
         return sorted(set(files))
 
     def phase_tags(self):
-        self.ui.head("Tag rules · genre map and single album artist")
+        self.ui.head("Tag rules · genre map, single album artist, artist aliases")
         files = self._tag_scope()
         if not files:
             self.ui.say("  nothing to check")
@@ -1825,14 +1868,19 @@ class Pipeline:
             self.store.set_canonical_genres(value, genres)
 
         changed: dict[str, dict] = {}
-        counts = {"genres": 0, "albumartists": 0}
+        counts = {"genres": 0, "albumartists": 0, "artists": 0, "artist": 0}
         seen_pairs: dict[tuple, int] = {}
+        alias_pairs: dict[tuple, int] = {}
         for f in files:
-            plan = plan_retag(f, lookup)
+            plan = plan_retag(f, lookup, self.store.artist_alias)
             if not plan:
                 continue
             for field_name, (old, new) in plan.items():
                 counts[field_name] += 1
+                if field_name == "artists":
+                    for a, b in zip(old, [self.store.artist_alias(x) or x for x in old]):
+                        if a != b:
+                            alias_pairs[(a, b)] = alias_pairs.get((a, b), 0) + 1
                 if field_name == "genres":
                     for value in old:
                         new_for = normalize_genres([value], lookup)
@@ -1849,8 +1897,11 @@ class Pipeline:
         for (old, new), n in sorted(seen_pairs.items(), key=lambda x: -x[1]):
             shown = "; ".join(new) if new else "(removed)"
             self.ui.say(f"  genre {old!r} -> {shown}  [{n} track(s)]")
+        for (old, new), n in sorted(alias_pairs.items(), key=lambda x: -x[1]):
+            self.ui.say(f"  artist {old!r} -> {new}  [{n} track(s)]")
         self.ui.say(f"  {verb} genres on {counts['genres']} file(s), "
                     f"album artists on {counts['albumartists']} file(s), "
+                    f"track artists on {max(counts['artists'], counts['artist'])} file(s), "
                     f"of {len(files)} checked")
         if changed:
             synced = self.runner.sync_tags(changed)
