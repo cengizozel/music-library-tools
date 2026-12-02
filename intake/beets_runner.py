@@ -182,6 +182,43 @@ class BeetsRunner:
         return self._run(["modify", "-y", "-a", f"albumartist={value}",
                           f"id:{beets_album_id}"])
 
+    def sync_tags(self, changed: dict[str, dict]) -> int:
+        """Mirror tag edits made outside beets into its db, so a later beets
+        write does not put the old values back. `changed` maps an absolute file
+        path to {"genres": [...], "albumartists": [...]} (either key optional).
+        Untracked files are ignored. Returns how many items were updated."""
+        if not changed or not self.db_path.exists():
+            return 0
+        from beets.library import Library
+        lib = Library(str(self.db_path), str(self.library_dir))
+        updated = 0
+        albums: dict[int, dict] = {}
+        try:
+            for item in lib.items():
+                path = os.fsdecode(item.path)
+                fields = changed.get(path)
+                if not fields:
+                    continue
+                for name, value in fields.items():
+                    item[name] = list(value)
+                item.store()
+                updated += 1
+                if item.album_id is not None:
+                    albums.setdefault(item.album_id, fields)
+            # album rows carry the same fields and would overwrite the items on
+            # the next album-level modify
+            for album_id, fields in albums.items():
+                album = lib.get_album(album_id)
+                if album is None:
+                    continue
+                for name, value in fields.items():
+                    if name == "albumartists":
+                        album[name] = list(value)
+                album.store(inherit=False)
+        finally:
+            lib._close()
+        return updated
+
     def fetch_lyrics(self, query: str = "") -> subprocess.CompletedProcess:
         args = ["lyrics"]
         if query:

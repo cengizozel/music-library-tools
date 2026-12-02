@@ -161,6 +161,28 @@ the library so backups carry it. Album lookups also match fuzzily (≥80% of the
 same tracks), so an album that gained a bonus track suggests its old decision
 as the default.
 
+### Genre and album artist tags
+
+Players that read tags list every distinct genre value and every album artist
+they find, so sloppy tags clutter their pages. Each run cleans the albums it
+just imported:
+
+- **Genres**: one genre per tag. Semicolon-joined values are split, empty and
+  number-only values are dropped, and everything else follows the `genre_map`
+  section of `decisions.json` (raw value to the genres to write: one item
+  respells, several split, an empty list drops). A joined-looking value with no
+  entry ("Rap/Hip Hop", "Pop, Rock") is asked about once and remembered.
+- **Album artists**: the multi-value `ALBUMARTISTS` tag is set to the single
+  `ALBUMARTIST`, so an album is filed under one artist. Track-level `ARTISTS`
+  is left alone, so guests still link to their own artist pages.
+
+To apply the rules to the whole library, for example after editing `genre_map`:
+
+```bash
+venv/bin/python intake/intake.py --retag --dry-run   # list the changes
+venv/bin/python intake/intake.py --retag             # write them
+```
+
 ## Running on a server (headless)
 
 Nothing here is tied to a particular machine — the pipeline is entirely

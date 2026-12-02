@@ -14,6 +14,9 @@ Sections:
                             "release_type": str, "track_keys": [...], "decided_at": iso}
   artist_map  lowercased raw albumartist -> canonical primary artist
               (identity mapping means "user said keep as-is")
+  genre_map   folded raw genre value -> list of genres to write instead
+              (one-item list = respell or keep, several = split, empty = drop;
+              see genre_normalizer)
 """
 
 import json
@@ -38,6 +41,7 @@ class DecisionStore:
             "tracks": {},
             "albums": {},
             "artist_map": {},
+            "genre_map": {},
             "attempts": {},   # album_key -> iso time of last failed quiet match
         }
         if self.path.exists():
@@ -47,7 +51,7 @@ class DecisionStore:
                     f"{self.path} was written by a newer tool "
                     f"(schema {loaded.get('schema_version')} > {SCHEMA_VERSION})"
                 )
-            for section in ("tracks", "albums", "artist_map", "attempts"):
+            for section in ("tracks", "albums", "artist_map", "genre_map", "attempts"):
                 self.data[section].update(loaded.get(section, {}))
 
     def save(self):
@@ -140,6 +144,17 @@ class DecisionStore:
 
     def set_canonical_artist(self, raw: str, canonical: str):
         self.data["artist_map"][fold(raw)] = canonical.strip()
+        self.mutations += 1
+        self.save()
+
+    # --- genre map ---
+
+    def canonical_genres(self, raw: str) -> list[str] | None:
+        hit = self.data["genre_map"].get(fold(raw))
+        return list(hit) if hit is not None else None
+
+    def set_canonical_genres(self, raw: str, genres: list[str]):
+        self.data["genre_map"][fold(raw)] = [g.strip() for g in genres if g.strip()]
         self.mutations += 1
         self.save()
 

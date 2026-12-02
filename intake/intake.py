@@ -43,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from audio_keys import track_key, album_key
 from decision_store import DecisionStore
 from artist_normalizer import detect, fold
+from genre_normalizer import normalize as normalize_genres, needs_decision, suggest
 from beets_runner import BeetsRunner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -221,6 +222,82 @@ def read_tags(path: Path) -> dict:
         return out
     except Exception:
         return {}
+
+
+def _tag_state(path: Path):
+    """(tag object, genres, albumartist, albumartists-or-None) of a FLAC or MP3;
+    None for other formats and unreadable files."""
+    ext = path.suffix.lower()
+    try:
+        if ext == ".flac":
+            from mutagen.flac import FLAC
+            t = FLAC(path)
+            return (t, list(t.get("genre", [])), list(t.get("albumartist", [])),
+                    list(t["albumartists"]) if "albumartists" in t else None)
+        if ext == ".mp3":
+            from mutagen.id3 import ID3
+            t = ID3(path)
+            tcon, tpe2 = t.get("TCON"), t.get("TPE2")
+            multi = next((f for f in t.getall("TXXX")
+                          if f.desc.upper() == "ALBUMARTISTS"), None)
+            return (t, list(tcon.text) if tcon else [], list(tpe2.text) if tpe2 else [],
+                    list(multi.text) if multi else None)
+    except Exception:
+        return None
+    return None
+
+
+def plan_retag(path: Path, lookup) -> dict:
+    """Tag changes the library rules call for on one file, as {field: (old, new)}.
+
+    genres        current GENRE values run through the genre map
+    albumartists  the multi-value ALBUMARTISTS tag reduced to the one canonical
+                  ALBUMARTIST. MusicBrainz fills it with every credited performer
+                  (composer, orchestra, conductor...), and players that read it
+                  list each of them as an album artist.
+    Empty dict when the file is already right."""
+    state = _tag_state(path)
+    if state is None:
+        return {}
+    _, genres, albumartist, albumartists = state
+    plan = {}
+    wanted = normalize_genres(genres, lookup)
+    if wanted != genres:
+        plan["genres"] = (genres, wanted)
+    if albumartists is not None and len(albumartist) == 1 and albumartists != albumartist:
+        plan["albumartists"] = (albumartists, albumartist)
+    return plan
+
+
+def apply_retag(path: Path, plan: dict) -> bool:
+    state = _tag_state(path)
+    if state is None or not plan:
+        return False
+    t = state[0]
+    try:
+        if path.suffix.lower() == ".flac":
+            if "genres" in plan:
+                if plan["genres"][1]:
+                    t["genre"] = plan["genres"][1]
+                elif "genre" in t:
+                    del t["genre"]
+            if "albumartists" in plan:
+                t["albumartists"] = plan["albumartists"][1]
+        else:
+            from mutagen.id3 import TCON, TXXX
+            if "genres" in plan:
+                t.delall("TCON")
+                if plan["genres"][1]:
+                    t.add(TCON(encoding=3, text=plan["genres"][1]))
+            if "albumartists" in plan:
+                for frame in t.getall("TXXX"):
+                    if frame.desc.upper() == "ALBUMARTISTS":
+                        t.delall(f"TXXX:{frame.desc}")
+                t.add(TXXX(encoding=3, desc="ALBUMARTISTS", text=plan["albumartists"][1]))
+        t.save()
+        return True
+    except Exception:
+        return False
 
 
 def parse_intlike(raw: str) -> int:
@@ -547,6 +624,7 @@ class Pipeline:
 
         self.stats: dict[str, int] = {}
         self.imported_albums: list[dict] = []   # beets album dicts imported this run
+        self.placed_dirs: list[Path] = []       # album dirs filled by manual placement
         self.seen_album_ids: set[str] = set()   # every album id observed this run,
                                                 # incl. ones from failed imports
         self.deleted_files: list[Path] = []
@@ -1514,6 +1592,7 @@ class Pipeline:
         normalize_album_covers(target)
         self.ui.say(f"    placed {moved} file(s) -> {target.relative_to(self.library)}")
         self.bump("manual_placed")
+        self.placed_dirs.append(target)
         if remember and placed_keys:
             self.store.set_album(album_key(placed_keys), action="asis",
                                  track_keys=placed_keys,
@@ -1695,6 +1774,89 @@ class Pipeline:
         self.bump("normalized")
         return True
 
+    # --- tag rules: genre map + one album artist ---
+
+    def _tag_scope(self) -> list[Path]:
+        """Files the tag rules look at: the whole library with --retag, otherwise
+        only what this run brought in."""
+        if self.args.retag:
+            roots = [self.library]
+        else:
+            roots = list(self.placed_dirs)
+            for album in self.imported_albums:
+                fields = self.runner.album_fields(album["id"])
+                roots.append(Path(fields["path"]) if fields else Path(album["path"]))
+        skip = {self.staging.name, ".music-tools"}
+        files = []
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for f in root.rglob("*"):
+                if (f.suffix.lower() in (".flac", ".mp3") and f.is_file()
+                        and not skip & set(f.relative_to(self.library).parts)):
+                    files.append(f)
+        return sorted(set(files))
+
+    def phase_tags(self):
+        self.ui.head("Tag rules · genre map and single album artist")
+        files = self._tag_scope()
+        if not files:
+            self.ui.say("  nothing to check")
+            return
+        lookup = self.store.canonical_genres
+
+        # joined-looking values without a stored answer: ask once per value
+        undecided: dict[str, int] = {}
+        for f in files:
+            state = _tag_state(f)
+            for value in (state[1] if state else []):
+                if needs_decision(value, lookup):
+                    undecided[value] = undecided.get(value, 0) + 1
+        for value, count in sorted(undecided.items()):
+            try:
+                answer = self.ui.ask_text(
+                    f"  genre '{value}' ({count} track(s)) looks like several genres "
+                    f"in one.\n  Write as (separate with ';', empty line keeps the "
+                    f"suggestion, '=' keeps it as-is)",
+                    "; ".join(suggest(value)), context=f"genre '{value}'")
+            except Deferred:
+                continue
+            genres = [value] if answer.strip() == "=" else answer.split(";")
+            self.store.set_canonical_genres(value, genres)
+
+        changed: dict[str, dict] = {}
+        counts = {"genres": 0, "albumartists": 0}
+        seen_pairs: dict[tuple, int] = {}
+        for f in files:
+            plan = plan_retag(f, lookup)
+            if not plan:
+                continue
+            for field_name, (old, new) in plan.items():
+                counts[field_name] += 1
+                if field_name == "genres":
+                    for value in old:
+                        new_for = normalize_genres([value], lookup)
+                        if new_for != [value]:
+                            seen_pairs[(value, tuple(new_for))] = \
+                                seen_pairs.get((value, tuple(new_for)), 0) + 1
+            if self.args.dry_run:
+                continue
+            if apply_retag(f, plan):
+                changed[str(f)] = {k: v[1] for k, v in plan.items()}
+            else:
+                self.ui.say(f"  WARNING could not write tags: {f}")
+        verb = "would change" if self.args.dry_run else "changed"
+        for (old, new), n in sorted(seen_pairs.items(), key=lambda x: -x[1]):
+            shown = "; ".join(new) if new else "(removed)"
+            self.ui.say(f"  genre {old!r} -> {shown}  [{n} track(s)]")
+        self.ui.say(f"  {verb} genres on {counts['genres']} file(s), "
+                    f"album artists on {counts['albumartists']} file(s), "
+                    f"of {len(files)} checked")
+        if changed:
+            synced = self.runner.sync_tags(changed)
+            self.ui.say(f"  beets db updated for {synced} tracked file(s)")
+            self.bump("retagged", len(changed))
+
     # --- phase 9: post-check + sync ---
 
     def phase_post(self):
@@ -1766,13 +1928,27 @@ class Pipeline:
     # --- driver ---
 
     def run(self) -> int:
-        if not self.staging.is_dir():
+        if not self.args.retag and not self.staging.is_dir():
             print(f"Error: staging '{self.staging}' is not a directory")
             return 1
         mode = "DRY RUN" if self.args.dry_run else ("AUTO" if self.args.auto else "interactive")
         self.ui.say(f"intake · library={self.library} · staging={self.staging} · mode={mode}")
 
         self._acquire_lock()
+        if self.args.retag:
+            # library-wide tag sweep only; staging is left alone
+            try:
+                self.phase_tags()
+            finally:
+                self._release_lock()
+            if self.store.mutations:
+                self.ui.say(f"  {self.store.mutations} decision(s) saved to {self.store.path}")
+            if self.ui.deferred:
+                self.ui.say(f"\n  deferred ({len(self.ui.deferred)}) — run interactively to resolve:")
+                for d in dict.fromkeys(self.ui.deferred):
+                    self.ui.say(f"    - {d}")
+                return 2
+            return 0
         try:
             self.phase_strip()
             self.phase_validate()
@@ -1784,10 +1960,14 @@ class Pipeline:
             # normalization sweeps the whole beets db: deferred questions from
             # earlier --auto runs must resurface even when staging is empty
             self.phase_normalize()
+            self.phase_tags()
             self.phase_post()
             self.phase_lyrics()
             self.phase_sync()
         finally:
+            # importing the last album can prune the emptied staging root with it
+            if not self.args.dry_run:
+                self.staging.mkdir(exist_ok=True)
             self._release_lock()
 
         self.ui.head("Summary")
@@ -1873,6 +2053,9 @@ def main():
                         help="non-interactive: apply stored decisions, defer questions")
     parser.add_argument("--dry-run", action="store_true", help="report only")
     parser.add_argument("--sync", action="store_true", help="run MP3 mirror sync at the end")
+    parser.add_argument("--retag", action="store_true",
+                        help="only apply the tag rules (genre map, single album artist) "
+                             "to the whole library; staging is not touched")
     args = parser.parse_args()
 
     cfg = load_config(args.config)

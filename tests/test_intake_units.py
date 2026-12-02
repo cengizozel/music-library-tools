@@ -713,3 +713,95 @@ def test_playlist_paths_map_to_mirror_and_names_are_fat_safe():
     assert text.endswith("#EXTINF:125,A - y\nA/[2000] X/01 - y.mp3\n")
     rb = plexlists.render_m3u8([(125, "A - y", "A/[2000] X/01 - y.mp3")], plexlists.ROCKBOX_PREFIX)
     assert rb.endswith("\n/Music/A/[2000] X/01 - y.mp3\n")
+
+
+# --- genre map / tag rules ---
+
+from genre_normalizer import normalize as normalize_genres, needs_decision, suggest
+from intake import plan_retag, apply_retag
+
+
+def _lookup(table):
+    from artist_normalizer import fold
+    folded = {fold(k): v for k, v in table.items()}
+    return lambda raw: folded.get(fold(raw))
+
+
+def test_genres_semicolon_split_and_junk_dropped():
+    got = normalize_genres(["Idm;Experimental;33;10;Electro", ""], _lookup({"idm": ["IDM"]}))
+    assert got == ["IDM", "Experimental", "Electro"]
+
+
+def test_genres_map_respells_splits_and_drops():
+    table = {"Hip-Hop": ["Hip Hop"], "Rap/Hip Hop": ["Rap", "Hip Hop"], "Unknown genre": []}
+    got = normalize_genres(["Hip-Hop", "Rap/Hip Hop", "Unknown genre", "Trap"], _lookup(table))
+    assert got == ["Hip Hop", "Rap", "Trap"]
+
+
+def test_genres_map_is_case_insensitive_and_clean_values_untouched():
+    table = {"Chamber Music": ["Chamber Music"]}
+    assert normalize_genres(["Chamber music", "Rock"], _lookup(table)) == ["Chamber Music", "Rock"]
+    assert normalize_genres(["Rock", "Hard Rock"], _lookup({})) == ["Rock", "Hard Rock"]
+
+
+def test_genres_needs_decision_only_for_undecided_joined_values():
+    lookup = _lookup({"Folk/Country": ["Folk", "Country"]})
+    assert needs_decision("Pop, Rock", lookup)
+    assert not needs_decision("Folk/Country", lookup)
+    assert not needs_decision("Hip Hop", lookup)
+    assert not needs_decision("A;B", lookup)      # semicolons split without asking
+    assert suggest("Indie Rock/Rock pop") == ["Indie Rock", "Rock pop"]
+
+
+def test_store_genre_map_roundtrip(tmp_path):
+    store = DecisionStore(tmp_path / "decisions.json")
+    assert store.canonical_genres("Hip-Hop") is None
+    store.set_canonical_genres("Hip-Hop", ["Hip Hop"])
+    store.set_canonical_genres("Other", [])
+    again = DecisionStore(tmp_path / "decisions.json")
+    assert again.canonical_genres("hip-hop") == ["Hip Hop"]
+    assert again.canonical_genres("Other") == []
+
+
+def _silent_flac(path):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "anullsrc=r=8000:cl=mono", "-t", "0.2", str(path)], check=True)
+
+
+def test_retag_flac_genres_and_single_album_artist(tmp_path):
+    from mutagen.flac import FLAC
+    f = tmp_path / "a.flac"
+    _silent_flac(f)
+    t = FLAC(f)
+    t["genre"] = ["Hip-Hop", "Rap/Hip Hop"]
+    t["albumartist"] = ["Bach, Johann Sebastian"]
+    t["albumartists"] = ["Johann Sebastian Bach", "Bach Collegium Japan"]
+    t["artists"] = ["Johann Sebastian Bach", "Masaaki Suzuki"]
+    t.save()
+    lookup = _lookup({"Hip-Hop": ["Hip Hop"], "Rap/Hip Hop": ["Rap", "Hip Hop"]})
+    plan = plan_retag(f, lookup)
+    assert plan["genres"][1] == ["Hip Hop", "Rap"]
+    assert plan["albumartists"][1] == ["Bach, Johann Sebastian"]
+    assert apply_retag(f, plan)
+    t = FLAC(f)
+    assert t["genre"] == ["Hip Hop", "Rap"]
+    assert t["albumartists"] == ["Bach, Johann Sebastian"]
+    assert t["artists"] == ["Johann Sebastian Bach", "Masaaki Suzuki"]   # track artists untouched
+    assert plan_retag(f, lookup) == {}                                     # second pass is a no-op
+
+
+def test_retag_mp3_joined_genre(tmp_path):
+    from mutagen.id3 import ID3, TCON, TPE2
+    f = tmp_path / "a.mp3"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "anullsrc=r=44100:cl=mono", "-t", "0.2", "-b:a", "64k", str(f)], check=True)
+    t = ID3(f)
+    t.delall("TCON")
+    t.add(TCON(encoding=3, text=["Gothic;Hip Hop;Lo-Fi"]))
+    t.add(TPE2(encoding=3, text=["BONES"]))
+    t.save()
+    plan = plan_retag(f, _lookup({}))
+    assert plan["genres"][1] == ["Gothic", "Hip Hop", "Lo-Fi"]
+    assert "albumartists" not in plan          # no ALBUMARTISTS tag, nothing to reduce
+    assert apply_retag(f, plan)
+    assert list(ID3(f)["TCON"].text) == ["Gothic", "Hip Hop", "Lo-Fi"]
